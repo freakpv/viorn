@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["lid","viorn"]
+members = ["lid", "skulka","viorn"]
 
 [workspace.lints.clippy]
 redundant_field_names = "allow"

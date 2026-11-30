@@ -1,0 +1,2 @@
+[alias]
+build-skulka = "build --package skulka --target bpfel-unknown-none --release -Zbuild-std=core"
