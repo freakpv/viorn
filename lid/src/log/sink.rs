@@ -28,7 +28,10 @@ impl SlidingLogFile {
         std::assert!(0 < rem_file_size && rem_file_size <= max_file_size / 2);
 
         use std::fs::OpenOptions;
-        let file = OpenOptions::new().append(true).open(file_path)?;
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(file_path)?;
         let meta = file.metadata()?;
 
         Ok(SlidingLogFile {
