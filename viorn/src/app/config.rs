@@ -1,11 +1,20 @@
 use serde::Deserialize;
-use std::{error::Error, fmt};
+use std::{error::Error, fmt, net};
 
+// TODO: Remove filter
 #[derive(Debug, Deserialize)]
 pub(super) struct Config {
+    pub(super) core: Core,
     pub(super) filter: Filter,
+    pub(super) quic_gen: QuicGenerator,
     pub(super) mgmt_server: MgmtServer,
     pub(super) logging: Logging,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct Core {
+    // io_uring or xdp;dev;ebpf_program_path
+    pub(super) kind: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -17,8 +26,16 @@ pub(super) struct Filter {
 }
 
 #[derive(Debug, Deserialize)]
+pub(super) struct QuicGenerator {
+    pub(super) origins4: Vec<net::Ipv4Addr>,
+    pub(super) origins6: Vec<net::Ipv6Addr>,
+    pub(super) bind_addr4: Option<net::SocketAddrV4>,
+    pub(super) bind_addr6: Option<net::SocketAddrV6>,
+}
+
+#[derive(Debug, Deserialize)]
 pub(super) struct MgmtServer {
-    pub(super) addr: std::net::IpAddr,
+    pub(super) addr: net::IpAddr,
     pub(super) port: u16,
 }
 

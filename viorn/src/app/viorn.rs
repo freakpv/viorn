@@ -1,4 +1,5 @@
 use super::config::Config;
+use crate::core;
 use anyhow::Context;
 use std::path::Path;
 use std::thread;
@@ -7,6 +8,7 @@ const LOG_QUEUE_SIZE: usize = 1024;
 const MAX_REM_FILE_SIZE: u64 = 100 * 1024 * 1024u64;
 
 pub struct Viorn {
+    core: core::Xdp,
     logger: lid::log::Logger,
     sig_sub: lid::signal::Subscriber,
     queues: Vec<u32>,
@@ -30,18 +32,25 @@ impl Viorn {
             config.logging.file_path.as_path(),
             max_file_size,
             rem_file_size,
-        )?;
+        )
+        .with_context(|| {
+            format!(
+                "Failed to open log file {}",
+                config.logging.file_path.display()
+            )
+        })?;
         let logger = lid::log::Logger::new(
             log_level,
             LOG_QUEUE_SIZE,
             [Box::new(sliding_log) as Box<dyn lid::log::LogSink>],
         );
 
-        let mut mem = [0u8; 1024];
-        let alloc = lid::alloc::BumpAllocator::with_upstream(&mut mem, std::alloc::System);
-        let _: Vec<i32, lid::alloc::BumpAllocator> = Vec::new_in(alloc);
+        // let mut mem = [0u8; 1024];
+        // let alloc = lid::alloc::BumpAllocator::with_upstream(&mut mem, std::alloc::System);
+        // let _: Vec<i32, lid::alloc::BumpAllocator> = Vec::new_in(alloc);
 
         Ok(Viorn {
+            core: core::Xdp::new("veth0", "/tmp/bpf.o")?,
             logger: logger,
             sig_sub: sig_sub,
             queues: config.filter.queues,

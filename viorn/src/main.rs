@@ -2,6 +2,7 @@ use args::Args;
 use getopts::Occur;
 
 mod app;
+mod core;
 
 fn main() -> anyhow::Result<()> {
     let mut args = Args::new("viorn", "traffic filter");
