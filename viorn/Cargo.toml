@@ -10,6 +10,8 @@ getopts = "0.2"
 serde = { version = "1.0.229", features = ["derive"] }
 toml = "1.1.7"
 lid = { path = "../lid" }
+xdp = "0.8.0"
+aya = "0.16.0"
 
 [lints]
 workspace = true

@@ -1,2 +1,3 @@
 [alias]
-build-skulka = "build --package skulka --target bpfel-unknown-none --release -Zbuild-std=core"
+nobpf = "build --workspace --exclude skulka"
+bpf = "build --package skulka --target bpfel-unknown-none --release -Zbuild-std=core"
