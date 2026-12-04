@@ -1,6 +1,6 @@
 use super::config::Config;
 use crate::core;
-use anyhow::Context;
+use anyhow::{anyhow, Context};
 use std::path::Path;
 use std::thread;
 
@@ -45,12 +45,20 @@ impl Viorn {
             [Box::new(sliding_log) as Box<dyn lid::log::LogSink>],
         );
 
+        let (kind, device, xdp_prog) = Self::parse_core_kind(&config.core.kind)?;
+        if kind != "xdp" {
+            return Err(anyhow!(
+                "core.kind different than xdp is currently not supported"
+            ));
+        }
+        let core = core::Xdp::new(&device, &xdp_prog)?;
+
         // let mut mem = [0u8; 1024];
         // let alloc = lid::alloc::BumpAllocator::with_upstream(&mut mem, std::alloc::System);
         // let _: Vec<i32, lid::alloc::BumpAllocator> = Vec::new_in(alloc);
 
         Ok(Viorn {
-            core: core::Xdp::new("veth0", "/tmp/bpf.o")?,
+            core: core,
             logger: logger,
             sig_sub: sig_sub,
             queues: config.filter.queues,
@@ -91,5 +99,38 @@ impl Viorn {
         F: FnOnce() + Send + 'scope,
     {
         thread::Builder::new().name(name).spawn_scoped(scope, func)
+    }
+
+    fn parse_core_kind<'a>(core_kind_str: &'a str) -> anyhow::Result<(&'a str, &'a str, &'a str)> {
+        let mut parts = core_kind_str.split(';');
+
+        let kind = parts
+            .next()
+            .context("Invalid core.kind: missing core type xdp or io_uring")?
+            .trim();
+        return match kind {
+            "xdp" => {
+                let err = "Invalid core.kind: missing xdp;<device>;<ebpf_program_path>";
+                let device = parts.next().context(err)?.trim();
+                let program = parts.next().context(err)?.trim();
+                if !device.is_empty() && !program.is_empty() {
+                    Ok((kind, device, program))
+                } else {
+                    Err(anyhow!(err))
+                }
+            }
+            "io_uring" => {
+                if parts.next().is_none() {
+                    Ok((kind, "", ""))
+                } else {
+                    Err(anyhow!(
+                        "Invalid core.kind: io_uring shouldn't have additional properties"
+                    ))
+                }
+            }
+            _ => Err(anyhow!(
+                "Invalid core.kind: invalid core type. Should be xdp or io_uring"
+            )),
+        };
     }
 }
