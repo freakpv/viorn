@@ -51,13 +51,16 @@ pub fn xdp_redirect(ctx: XdpContext) -> u32 {
 #[inline(always)]
 fn ptr_at<T>(ctx: &XdpContext, offset: usize) -> *const T {
     let (beg, end) = (ctx.data(), ctx.data_end());
-    if end - beg < offset + mem::size_of::<T>() {
-        return ptr::null();
-    }
     let addr = beg + offset;
-    if addr % mem::align_of::<T>() != 0 {
+    if addr + mem::size_of::<T>() > end {
         return ptr::null();
     }
+    // Checking the offset/addr for correct alignment confuses
+    // the verifier because it thinks that we mask the returned address
+    // and rejects the program. Thus the below check is not present.
+    // if addr % mem::align_of::<T>() != 0 {
+    //     return ptr::null();
+    // }
     addr as *const T
 }
 
