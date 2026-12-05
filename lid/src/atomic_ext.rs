@@ -21,7 +21,7 @@ impl AtomicExt<u32> for atomic::AtomicU32 {
             )
         };
         if res == 0 {
-            return true;
+            return self.load(order) != old_val; // Could be spurious wakeup according to `man futex`
         }
         match io::Error::last_os_error().raw_os_error().unwrap() {
             libc::EWOULDBLOCK => return true, // Already different value
@@ -39,7 +39,7 @@ impl AtomicExt<u32> for atomic::AtomicU32 {
                 1,
             )
         };
-        std::assert!(res == 0); // May return different res only for EINVAL. This should not happen
+        std::assert!(res >= 0); // May return different res only for EINVAL. This should not happen
     }
     fn notify_all(&self) {
         let res = unsafe {
@@ -50,6 +50,6 @@ impl AtomicExt<u32> for atomic::AtomicU32 {
                 libc::c_int::MAX,
             )
         };
-        std::assert!(res == 0); // May return different res only for EINVAL. This should not happen
+        std::assert!(res >= 0); // May return different res only for EINVAL. This should not happen
     }
 }
