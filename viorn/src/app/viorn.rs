@@ -51,7 +51,8 @@ impl Viorn {
                 "core.kind different than xdp is currently not supported"
             ));
         }
-        let core = core::Xdp::new(&device, &xdp_prog)?;
+        let num_queues = 1; // TODO
+        let core = core::Xdp::new(&device, &xdp_prog, num_queues)?;
 
         // let mut mem = [0u8; 1024];
         // let alloc = lid::alloc::BumpAllocator::with_upstream(&mut mem, std::alloc::System);

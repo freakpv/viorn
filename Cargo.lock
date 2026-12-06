@@ -564,6 +564,7 @@ dependencies = [
  "anyhow",
  "args",
  "aya",
+ "fastvec",
  "getopts",
  "lid",
  "serde",
