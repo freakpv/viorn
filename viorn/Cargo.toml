@@ -13,6 +13,8 @@ toml = "1.1.7"
 lid = { path = "../lid" }
 xdp = "0.8.0"
 aya = "0.16.0"
+quiche = "0.30.1"
+libc = "=0.2.189"
 
 [lints]
 workspace = true
