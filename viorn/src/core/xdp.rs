@@ -1,11 +1,27 @@
-use anyhow::Context;
+use anyhow::{anyhow, Context};
 use aya::programs;
-use std::ffi;
 use std::os::fd::AsRawFd;
 use std::path::Path;
+use std::{ffi, net};
 use xdp::{nic, socket, umem};
 
+const ORIGINS_IPV4_SIZE: usize = 16;
+const ORIGINS_IPV6_SIZE: usize = 4;
+
+type OriginsIpv4Entry = [u32; ORIGINS_IPV4_SIZE];
+type OriginsIpv6Entry = [u128; ORIGINS_IPV6_SIZE];
 type XdpQueuesVec = fastvec::SmallVec<(umem::Umem, xdp::Rings, socket::XdpSocket), 8>;
+
+pub struct XdpConfig<'a, 'b, T: AsRef<Path>> {
+    device: &'a str,
+    ebpf_prog_path: T,
+    num_queues: u32,
+    frame_size: u32,
+    frame_count: u32,
+    num_rx_fill_desc: u32,
+    num_tx_compl_desc: u32,
+    origins: &'b [net::IpAddr],
+}
 
 pub struct Xdp {
     // TODO
@@ -14,14 +30,11 @@ pub struct Xdp {
 }
 
 impl Xdp {
-    pub fn new<P: AsRef<Path>>(
-        device: &str,
-        ebpf_prog_path: P,
-        nqueues: u32,
-    ) -> anyhow::Result<Xdp> {
-        let device = ffi::CString::new(device)?;
-        let mut bpf = Self::load_bpf_program(&device, ebpf_prog_path)?;
-        let queues = Self::setup_xdp_queues(&device, &mut bpf, nqueues)?;
+    pub fn new<T: AsRef<Path>>(cfg: XdpConfig<T>) -> anyhow::Result<Xdp> {
+        let device = ffi::CString::new(cfg.device)?;
+        let mut bpf = Self::load_bpf_program(&device, &cfg.ebpf_prog_path)?;
+        let queues = Self::setup_xdp_queues(&device, &mut bpf, &cfg)?;
+        Self::set_origins(&mut bpf, cfg.origins)?;
         Ok(Xdp {
             bpf: bpf,
             queues: queues,
@@ -57,49 +70,57 @@ impl Xdp {
         Ok(bpf)
     }
 
-    fn setup_xdp_queues(
+    fn setup_xdp_queues<T: AsRef<Path>>(
         device: &ffi::CString,
         bpf: &mut aya::Ebpf,
-        nqueues: u32,
+        cfg: &XdpConfig<T>,
     ) -> anyhow::Result<XdpQueuesVec> {
+        let frame_size = match cfg.frame_size {
+            2048 => Ok(umem::FrameSize::TwoK),
+            4096 => Ok(umem::FrameSize::FourK),
+            _ => Err(anyhow!(
+                "Invalid xdp.frame_size. Only 2048 or 4096 are supported"
+            )),
+        }?;
         let mut xsk_map: aya::maps::XskMap<_> = bpf
             .map_mut("RX_SOCKS")
             .context("Missing RX_SOCKS map")?
             .try_into()?;
         // TODO: Get nic capabilities: HW checksums, etc and use them for the setup
         let mut queues = XdpQueuesVec::new();
-        for queue_idx in 0..nqueues {
+        for queue_idx in 0..cfg.num_queues {
             let ifindex = nic::NicIndex::lookup_by_name(device)
                 .with_context(|| format!("Failed to find network interface {}", device.display()))?
                 .with_context(|| format!("Network interface {} doesn't exist", device.display()))?;
 
             let umem_cfg = umem::UmemCfgBuilder {
-                frame_size: umem::FrameSize::TwoK,
-                head_room: 0u32,
-                frame_count: 8192u32,
+                frame_size: frame_size,
+                head_room: 0,
+                frame_count: cfg.frame_count,
                 tx_checksum: false, // TDDO
                 tx_timestamp: false,
                 software_checksum: false, // TODO
             }
             .build()
             .context("Invalid UMEM configuration")?;
+            // TODO: The UMem should come from huge pages
             let umem = umem::Umem::map(umem_cfg).context("Failed to allocate UMEM")?;
 
             let ring_cfg = xdp::RingConfigBuilder {
-                rx_count: 2048u32,
-                tx_count: 2048u32,
-                fill_count: 2048u32,
-                completion_count: 2048u32,
+                rx_count: cfg.num_rx_fill_desc,
+                tx_count: cfg.num_tx_compl_desc,
+                fill_count: cfg.num_rx_fill_desc,
+                completion_count: cfg.num_tx_compl_desc,
             }
             .build()
             .context("Invalid ring configuration")?;
 
             let mut builder =
                 socket::XdpSocketBuilder::new().context("Failed to create AF_XDP socket")?;
-            let (rings, mut bind_flags) = builder
+            let (rings, bind_flags) = builder
                 .build_rings(&umem, ring_cfg)
                 .context("Failed to initialize XDP rings")?;
-            bind_flags.force_zerocopy();
+            //bind_flags.force_zerocopy(); // TODO: May not be supported
             let socket = builder
                 .bind(ifindex, queue_idx, bind_flags)
                 .context("Failed to bind AF_XDP socket")?;
@@ -116,5 +137,70 @@ impl Xdp {
             queues.push((umem, rings, socket));
         }
         Ok(queues)
+    }
+
+    fn set_origins(bpf: &mut aya::Ebpf, origins: &[net::IpAddr]) -> anyhow::Result<()> {
+        let mut i4 = 0usize;
+        let mut i6 = 0usize;
+        let mut origins4 = OriginsIpv4Entry::default();
+        let mut origins6 = OriginsIpv6Entry::default();
+        for origin in origins.iter() {
+            match origin {
+                net::IpAddr::V4(origin) => {
+                    if i4 >= ORIGINS_IPV4_SIZE {
+                        return Err(anyhow!(
+                            "Too many Ipv4 origins given. Max allowed {}",
+                            ORIGINS_IPV4_SIZE
+                        ));
+                    }
+                    origins4[i4] = origin.to_bits();
+                    i4 += 1;
+                }
+                net::IpAddr::V6(origin) => {
+                    if i6 >= ORIGINS_IPV6_SIZE {
+                        return Err(anyhow!(
+                            "Too many Ipv6 origins given. Max allowed {}",
+                            ORIGINS_IPV6_SIZE
+                        ));
+                    }
+                    origins6[i6] = origin.to_bits();
+                    i6 += 1;
+                }
+            }
+        }
+        {
+            let mut origins: aya::maps::Array<_, OriginsIpv4Entry> = bpf
+                .map_mut("ORIGINS_IPV4")
+                .context("Missing ORIGINS_IPV4 map")?
+                .try_into()?;
+            origins.set(0, &origins4, 0);
+        }
+        {
+            let mut origins: aya::maps::Array<_, OriginsIpv6Entry> = bpf
+                .map_mut("ORIGINS_IPV6")
+                .context("Missing ORIGINS_IPV6 map")?
+                .try_into()?;
+
+            origins.set(0, &origins6, 0);
+        }
+        Ok(())
+    }
+
+    /// Placeholder packet receive API for the QUIC client.
+    ///
+    /// The returned packet and metadata will eventually come from an RX ring.
+    pub fn recv_packet(&mut self) -> Option<(Vec<u8>, quiche::RecvInfo)> {
+        None
+    }
+
+    /// Placeholder packet transmit API for the QUIC client.
+    ///
+    /// The packet and metadata will eventually be copied into a TX ring.
+    pub fn send_packet(
+        &mut self,
+        _packet: &[u8],
+        _send_info: quiche::SendInfo,
+    ) -> anyhow::Result<()> {
+        Ok(())
     }
 }

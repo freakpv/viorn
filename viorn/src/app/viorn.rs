@@ -1,26 +1,49 @@
 use super::config::Config;
 use crate::core;
 use anyhow::{anyhow, Context};
-use std::path::Path;
-use std::thread;
+use fastvec::SmallVec;
+use lid::{dns, log, signal};
+use std::{net, path::Path, thread};
+
+// TODO: Remove the example code
+// let mut mem = [0u8; 1024];
+// let alloc = lid::alloc::BumpAllocator::with_upstream(&mut mem, std::alloc::System);
+// let _: Vec<i32, lid::alloc::BumpAllocator> = Vec::new_in(alloc);
 
 const LOG_QUEUE_SIZE: usize = 1024;
 const MAX_REM_FILE_SIZE: u64 = 100 * 1024 * 1024u64;
 
+enum Core {
+    Xdp(core::Xdp),
+    IoUring(core::IoUring),
+}
+
 pub struct Viorn {
-    core: core::Xdp,
-    logger: lid::log::Logger,
-    sig_sub: lid::signal::Subscriber,
-    queues: Vec<u32>,
+    core: Core,
+    logger: log::Logger,
+    sig_sub: signal::Subscriber,
 }
 
 impl Viorn {
     pub fn new<P: AsRef<Path>>(config_path: P) -> anyhow::Result<Viorn> {
-        use lid::signal;
         let sig_sub = signal::subscribe(&[signal::SIGINT, signal::SIGTERM])?;
+
         let config = std::fs::read_to_string(&config_path)
             .with_context(|| format!("Failed to read config {}", config_path.as_ref().display()))
             .and_then(|config_data| Config::load(&config_data))?;
+
+        let logger = Self::init_logger(&config)?;
+
+        let core = Self::init_core(&config)?;
+
+        Ok(Viorn {
+            core: core,
+            logger: logger,
+            sig_sub: sig_sub,
+        })
+    }
+
+    fn init_logger(config: &Config) -> anyhow::Result<log::Logger> {
         let log_level = config
             .logging
             .log_level
@@ -28,7 +51,7 @@ impl Viorn {
             .map_err(anyhow::Error::msg)?;
         let max_file_size = config.logging.max_size_mb as u64 * 1024 * 1024;
         let rem_file_size = std::cmp::min(MAX_REM_FILE_SIZE, (5 * max_file_size) / 100);
-        let sliding_log = lid::log::SlidingLogFile::open(
+        let sliding_log = log::SlidingLogFile::open(
             config.logging.file_path.as_path(),
             max_file_size,
             rem_file_size,
@@ -39,40 +62,67 @@ impl Viorn {
                 config.logging.file_path.display()
             )
         })?;
-        let logger = lid::log::Logger::new(
+        Ok(log::Logger::new(
             log_level,
             LOG_QUEUE_SIZE,
-            [Box::new(sliding_log) as Box<dyn lid::log::LogSink>],
-        );
+            [Box::new(sliding_log) as Box<dyn log::LogSink>],
+        ))
+    }
 
-        let (kind, device, xdp_prog) = Self::parse_core_kind(&config.core.kind)?;
-        if kind != "xdp" {
-            return Err(anyhow!(
-                "core.kind different than xdp is currently not supported"
-            ));
+    fn init_core(config: &Config) -> anyhow::Result<Core> {
+        let origins = Self::load_origins(&config.quic_gen.origins)?;
+        return match config.core.kind.as_str() {
+            "xdp" => {
+                if let Some(ref cfg) = config.xdp {
+                    let xdp = core::Xdp::new(core::XdpConfig {
+                        device: &cfg.device,
+                        ebpf_prog_path: &cfg.bpf_program,
+                        num_queues: config.core.num_runners,
+                        frame_size: cfg.frame_size,
+                        frame_count: cfg.frame_count,
+                        num_rx_fill_desc: cfg.num_rx_fill_desc,
+                        num_tx_compl_desc: cfg.num_tx_compl_desc,
+                        origins: origins.as_slice(),
+                    })?;
+                    Ok(Core::Xdp(xdp))
+                } else {
+                    Err(anyhow!(
+                        r#"The [xdp] section must be present if core.kind = "xdp""#
+                    ))
+                }
+            }
+            "io_uring" => {
+                // TODO: Add support
+                Err(anyhow!("core.kind io_uring is currently not supported"))
+            }
+            _ => Err(anyhow!(
+                "Invalid core.kind: invalid core type. Should be xdp or io_uring"
+            )),
+        };
+    }
+
+    fn load_origins(origins: &[String]) -> anyhow::Result<SmallVec<net::IpAddr, 20>> {
+        let mut ret = SmallVec::<net::IpAddr, 20>::new();
+        // Intentionally use only the first resolve result.
+        // They should be ordered by preference and the first should be the most preferred one.
+        // This could mean that we'll use IPv4 instead of IPv6 for some origins which resolve
+        // in both ways. This could be fixed later.
+        for origin in origins.iter() {
+            let mut resolved = dns::resolve(origin).map_err(anyhow::Error::msg)?;
+            // There must be at least one address otherwise the resolve call returns an error
+            ret.push(resolved.next().unwrap());
         }
-        let num_queues = 1; // TODO
-        let core = core::Xdp::new(&device, &xdp_prog, num_queues)?;
-
-        // let mut mem = [0u8; 1024];
-        // let alloc = lid::alloc::BumpAllocator::with_upstream(&mut mem, std::alloc::System);
-        // let _: Vec<i32, lid::alloc::BumpAllocator> = Vec::new_in(alloc);
-
-        Ok(Viorn {
-            core: core,
-            logger: logger,
-            sig_sub: sig_sub,
-            queues: config.filter.queues,
-        })
+        Ok(ret)
     }
 
     pub fn run(&mut self) -> anyhow::Result<()> {
         let logger = &self.logger;
         let sig_sub = &self.sig_sub;
-        let cnt_runners = self.queues.len();
+        //let xdp_core = &mut self.core;
+        //let cnt_runners = self.queues.len();
         thread::scope(|s| {
             let mut runners = vec![];
-            runners.reserve_exact(cnt_runners + 2);
+            runners.reserve_exact(3);
             runners.push(Self::spawn_thread(s, "viorn-logger".into(), || {
                 logger.run()
             }));
@@ -81,13 +131,61 @@ impl Viorn {
                 let _ = sig_sub.wait();
                 logger.stop();
             }));
-            for i in 0..cnt_runners {
-                runners.push(Self::spawn_thread(s, "viorn-runner".into(), move || {
-                    // TODO
-                    lid::log_info!(logger, "This is thread{}\n", i);
-                }));
-            }
+            runners.push(Self::spawn_thread(s, "viorn-runner".into(), || {
+                //if let Err(err) = Self::client_loop(xdp_core) {
+                //    eprintln!("QUIC client stopped: {err:#}");
+                //}
+                // TODO
+                //lid::log_info!(logger, "This is thread{}\n", i);
+            }));
         });
+        Ok(())
+    }
+
+    fn client_loop(_xdp: &mut core::Xdp) -> anyhow::Result<()> {
+        /*
+        // TODO: Move these values to Config once the packet path is wired up.
+        const SERVER_NAME: &str = "example.com";
+        const LOCAL_ADDR: SocketAddr =
+            SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0);
+        const PEER_ADDR: SocketAddr =
+            SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 4433);
+        const MAX_PACKET_SIZE: usize = 1350;
+
+        let scid = quiche::ConnectionId::from_ref(b"viorn-client-001");
+        let mut config = quiche::Config::new(quiche::PROTOCOL_VERSION)?;
+        config.verify_peer(false);
+        config.set_application_protos(&[b"h3"])?;
+
+        let mut conn =
+            quiche::connect(Some(SERVER_NAME), &scid, LOCAL_ADDR, PEER_ADDR, &mut config)?;
+
+        let mut packet = [0u8; MAX_PACKET_SIZE];
+
+        loop {
+            // Drain all QUIC packets currently ready to send.
+            loop {
+                match conn.send(&mut packet) {
+                    Ok((written, send_info)) => {
+                        xdp.send_packet(&packet[..written], send_info)?;
+                    }
+                    Err(quiche::Error::Done) => break,
+                    Err(err) => return Err(err.into()),
+                }
+            }
+
+            // The placeholder XDP receive method currently returns None.
+            let Some((mut received, recv_info)) = xdp.recv_packet() else {
+                break;
+            };
+
+            conn.recv(&mut received, recv_info)?;
+
+            if conn.is_established() {
+                break;
+            }
+        }
+        */
         Ok(())
     }
 
@@ -100,38 +198,5 @@ impl Viorn {
         F: FnOnce() + Send + 'scope,
     {
         thread::Builder::new().name(name).spawn_scoped(scope, func)
-    }
-
-    fn parse_core_kind<'a>(core_kind_str: &'a str) -> anyhow::Result<(&'a str, &'a str, &'a str)> {
-        let mut parts = core_kind_str.split(';');
-
-        let kind = parts
-            .next()
-            .context("Invalid core.kind: missing core type xdp or io_uring")?
-            .trim();
-        return match kind {
-            "xdp" => {
-                let err = "Invalid core.kind: missing xdp;<device>;<ebpf_program_path>";
-                let device = parts.next().context(err)?.trim();
-                let program = parts.next().context(err)?.trim();
-                if !device.is_empty() && !program.is_empty() {
-                    Ok((kind, device, program))
-                } else {
-                    Err(anyhow!(err))
-                }
-            }
-            "io_uring" => {
-                if parts.next().is_none() {
-                    Ok((kind, "", ""))
-                } else {
-                    Err(anyhow!(
-                        "Invalid core.kind: io_uring shouldn't have additional properties"
-                    ))
-                }
-            }
-            _ => Err(anyhow!(
-                "Invalid core.kind: invalid core type. Should be xdp or io_uring"
-            )),
-        };
     }
 }
