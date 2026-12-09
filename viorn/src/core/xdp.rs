@@ -20,7 +20,7 @@ pub struct XdpConfig<'a, 'b, T: AsRef<Path>> {
     pub frame_count: u32,
     pub num_rx_fill_desc: u32,
     pub num_tx_compl_desc: u32,
-    pub origins: &'b [net::IpAddr],
+    pub origins: &'b [net::SocketAddr],
 }
 
 pub struct Xdp {
@@ -139,13 +139,13 @@ impl Xdp {
         Ok(queues)
     }
 
-    fn set_origins(bpf: &mut aya::Ebpf, origins: &[net::IpAddr]) -> anyhow::Result<()> {
+    fn set_origins(bpf: &mut aya::Ebpf, origins: &[net::SocketAddr]) -> anyhow::Result<()> {
         let mut i4 = 0usize;
         let mut i6 = 0usize;
         let mut origins4 = OriginsIpv4Entry::default();
         let mut origins6 = OriginsIpv6Entry::default();
         for origin in origins.iter() {
-            match origin {
+            match origin.ip() {
                 net::IpAddr::V4(origin) => {
                     if i4 >= ORIGINS_IPV4_SIZE {
                         return Err(anyhow!(

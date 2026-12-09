@@ -1,7 +1,6 @@
 use super::config::Config;
 use crate::core;
 use anyhow::{anyhow, Context};
-use fastvec::SmallVec;
 use lid::{dns, log, signal};
 use std::{net, path::Path, thread};
 
@@ -18,8 +17,14 @@ enum Core {
     IoUring(core::IoUring),
 }
 
+struct Origin {
+    domain_name: String,
+    address: net::SocketAddr,
+}
+
 pub struct Viorn {
     core: Core,
+    origins: Vec<Origin>, // TODO: Custom allocator
     logger: log::Logger,
     sig_sub: signal::Subscriber,
 }
@@ -28,22 +33,31 @@ impl Viorn {
     pub fn new<P: AsRef<Path>>(config_path: P) -> anyhow::Result<Viorn> {
         let sig_sub = signal::subscribe(&[signal::SIGINT, signal::SIGTERM])?;
 
-        let config = std::fs::read_to_string(&config_path)
-            .with_context(|| format!("Failed to read config {}", config_path.as_ref().display()))
-            .and_then(|config_data| Config::load(&config_data))?;
+        let config = Self::load_config(config_path)?;
 
-        let logger = Self::init_logger(&config)?;
+        let logger = Self::create_logger(&config)?;
 
-        let core = Self::init_core(&config)?;
+        let resolved_origins = Self::resolve_origins(&config.quic_gen.origins)?;
+
+        let origins = Self::create_origins(&config.quic_gen.origins, &resolved_origins);
+
+        let core = Self::create_core(&config, &resolved_origins)?;
 
         Ok(Viorn {
             core: core,
+            origins: origins,
             logger: logger,
             sig_sub: sig_sub,
         })
     }
 
-    fn init_logger(config: &Config) -> anyhow::Result<log::Logger> {
+    fn load_config<P: AsRef<Path>>(config_path: P) -> anyhow::Result<Config> {
+        std::fs::read_to_string(&config_path)
+            .with_context(|| format!("Failed to read config {}", config_path.as_ref().display()))
+            .and_then(|config_data| Config::load(&config_data))
+    }
+
+    fn create_logger(config: &Config) -> anyhow::Result<log::Logger> {
         let log_level = config
             .logging
             .log_level
@@ -69,8 +83,35 @@ impl Viorn {
         ))
     }
 
-    fn init_core(config: &Config) -> anyhow::Result<Core> {
-        let origins = Self::load_origins(&config.quic_gen.origins)?;
+    fn resolve_origins(origins: &[String]) -> anyhow::Result<Vec<net::SocketAddr>> {
+        let mut ret = Vec::<net::SocketAddr>::new();
+        // Intentionally use only the first resolve result.
+        // They should be ordered by preference and the first should be the most preferred one.
+        // This could mean that we'll use IPv4 instead of IPv6 for some origins which resolve
+        // in both ways. This could be fixed later.
+        for origin in origins.iter() {
+            let mut resolved = dns::resolve(origin).map_err(anyhow::Error::msg)?;
+            // There must be at least one address otherwise the resolve call returns an error
+            ret.push(resolved.next().unwrap());
+        }
+        Ok(ret)
+    }
+
+    fn create_origins(raw_origins: &[String], resolved_origins: &[net::SocketAddr]) -> Vec<Origin> {
+        // At the point when this function is called we know that each entry of the raw origins
+        // have been parsed successfully i.e. it contains ':' delimiter for sure and thus "unwrap".
+        // We also know that the `resolved_origins` have been produced from the raw ones and thus
+        // their count should be equal.
+        assert!(raw_origins.len() == resolved_origins.len());
+        std::iter::zip(raw_origins, resolved_origins)
+            .map(|pair| Origin {
+                domain_name: pair.0.split_once(':').unwrap().0.to_string(),
+                address: *pair.1,
+            })
+            .collect::<Vec<Origin>>()
+    }
+
+    fn create_core(config: &Config, origins: &[net::SocketAddr]) -> anyhow::Result<Core> {
         return match config.core.kind.as_str() {
             "xdp" => {
                 if let Some(ref cfg) = config.xdp {
@@ -82,7 +123,7 @@ impl Viorn {
                         frame_count: cfg.frame_count,
                         num_rx_fill_desc: cfg.num_rx_fill_desc,
                         num_tx_compl_desc: cfg.num_tx_compl_desc,
-                        origins: origins.as_slice(),
+                        origins: origins,
                     })?;
                     Ok(Core::Xdp(xdp))
                 } else {
@@ -99,20 +140,6 @@ impl Viorn {
                 "Invalid core.kind: invalid core type. Should be xdp or io_uring"
             )),
         };
-    }
-
-    fn load_origins(origins: &[String]) -> anyhow::Result<SmallVec<net::IpAddr, 20>> {
-        let mut ret = SmallVec::<net::IpAddr, 20>::new();
-        // Intentionally use only the first resolve result.
-        // They should be ordered by preference and the first should be the most preferred one.
-        // This could mean that we'll use IPv4 instead of IPv6 for some origins which resolve
-        // in both ways. This could be fixed later.
-        for origin in origins.iter() {
-            let mut resolved = dns::resolve(origin).map_err(anyhow::Error::msg)?;
-            // There must be at least one address otherwise the resolve call returns an error
-            ret.push(resolved.next().unwrap());
-        }
-        Ok(ret)
     }
 
     pub fn run(&mut self) -> anyhow::Result<()> {
