@@ -1,3 +1,6 @@
 [alias]
 nobpf = "build --workspace --exclude skulka"
 bpf = "build --package skulka --target bpfel-unknown-none --release -Zbuild-std=core"
+
+[env]
+BORING_BSSL_RUST_CPPLIB = "static:-bundle=stdc++"
