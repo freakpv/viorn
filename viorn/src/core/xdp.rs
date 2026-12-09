@@ -13,14 +13,14 @@ type OriginsIpv6Entry = [u128; ORIGINS_IPV6_SIZE];
 type XdpQueuesVec = fastvec::SmallVec<(umem::Umem, xdp::Rings, socket::XdpSocket), 8>;
 
 pub struct XdpConfig<'a, 'b, T: AsRef<Path>> {
-    device: &'a str,
-    ebpf_prog_path: T,
-    num_queues: u32,
-    frame_size: u32,
-    frame_count: u32,
-    num_rx_fill_desc: u32,
-    num_tx_compl_desc: u32,
-    origins: &'b [net::IpAddr],
+    pub device: &'a str,
+    pub ebpf_prog_path: T,
+    pub num_queues: u32,
+    pub frame_size: u32,
+    pub frame_count: u32,
+    pub num_rx_fill_desc: u32,
+    pub num_tx_compl_desc: u32,
+    pub origins: &'b [net::IpAddr],
 }
 
 pub struct Xdp {
