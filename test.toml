@@ -1,0 +1,33 @@
+[core]
+kind = "xdp"
+num_runners = 1
+
+# Optional section which must be present only if core.kind = "xdp"
+[xdp]
+device = "veth0"
+bpf_program = "/z/viorn/target/bpfel-unknown-none/release/skulka"
+# 2048 or 4096
+frame_size = 2048
+# The allocated memory will be at least frame_count * frame_size
+# or rounded up to the huge page size (2MB) in which case the frame_count will be bigger.
+frame_count = 8192
+# The number of descriptors in the RX and FILL rings
+num_rx_fill_desc = 2048
+# The number of descriptors in the TX and COMPLETION rings
+num_tx_compl_desc = 2048
+
+# www.http3check.net - 208.167.245.252
+[quic_gen]
+origins = ["h3.test:4433"]
+bind_addr4 = "192.168.100.1"
+#bind_addr6 =
+bind_port_range = "1024-65535"
+
+[mgmt_server]
+bind_addr = "127.0.0.1"
+bind_port = 54321
+
+[logging]
+file_path = "/z/viorn/test.log"
+max_size_mb = 2
+log_level = "info"

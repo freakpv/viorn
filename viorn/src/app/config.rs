@@ -1,5 +1,5 @@
-use serde::Deserialize;
-use std::net;
+use serde::{Deserialize, Deserializer};
+use std::{fmt, net, str};
 
 #[derive(Debug, Deserialize)]
 pub(super) struct Config {
@@ -32,12 +32,14 @@ pub(super) struct QuicGenerator {
     pub(super) origins: Vec<String>,
     pub(super) bind_addr4: Option<net::Ipv4Addr>,
     pub(super) bind_addr6: Option<net::Ipv6Addr>,
+    #[serde(deserialize_with = "deserialize_from_str")]
+    pub(super) bind_port_range: lid::net::PortRange,
 }
 
 #[derive(Debug, Deserialize)]
 pub(super) struct MgmtServer {
-    pub(super) addr: net::IpAddr,
-    pub(super) port: u16,
+    pub(super) bind_addr: net::IpAddr,
+    pub(super) bind_port: u16,
 }
 
 #[derive(Debug, Deserialize)]
@@ -45,6 +47,18 @@ pub(super) struct Logging {
     pub(super) file_path: std::path::PathBuf,
     pub(super) max_size_mb: u32,
     pub(super) log_level: String,
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+
+fn deserialize_from_str<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: str::FromStr,
+    T::Err: fmt::Display,
+{
+    let s = String::deserialize(d)?;
+    s.parse().map_err(serde::de::Error::custom)
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
