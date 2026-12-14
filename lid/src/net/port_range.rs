@@ -28,6 +28,22 @@ impl PortRange {
     pub fn last(&self) -> u16 {
         self.last
     }
+    /// Splits the range into exactly `n` non-empty, contiguous sub-ranges.
+    /// Returns `None` when `n` is 0 or greater than the number of ports.
+    /// The first `number_of_ports % n` sub-ranges contain one extra port.
+    pub fn split_into_n(&self, n: usize) -> Option<PortSubRange> {
+        let nports = 1usize + self.last as usize - self.first as usize;
+        if n == 0 || nports > n {
+            return None;
+        }
+        let (range, remainder) = (nports / n, nports % n);
+        Some(PortSubRange {
+            first: self.first,
+            range: range as u16,
+            remainder: remainder as u16,
+            remaining: n as u16,
+        })
+    }
 }
 
 impl iter::Iterator for PortRange {
@@ -39,8 +55,7 @@ impl iter::Iterator for PortRange {
             self.first += 1;
             Some(ret)
         } else if self.first != 0 {
-            self.first = 0;
-            self.last = 0;
+            (self.first, self.last) = (0, 0);
             Some(ret)
         } else {
             None
@@ -100,3 +115,39 @@ impl fmt::Display for ParsePortRangeError {
 }
 
 impl std::error::Error for ParsePortRangeError {}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+
+#[derive(Debug, Clone, Copy)]
+pub struct PortSubRange {
+    first: u16,
+    range: u16,
+    remainder: u16,
+    remaining: u16,
+}
+
+impl iter::Iterator for PortSubRange {
+    type Item = PortRange;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+
+        let extra = u16::from(self.remainder > 0);
+        let len = self.range + extra;
+
+        let first = self.first;
+        let last = first + len - 1;
+
+        self.remainder -= extra;
+        self.remaining -= 1;
+        // Do not increment after the final range. This avoids overflowing
+        // when the final port is u16::MAX.
+        if self.remaining > 0 {
+            self.first = last + 1;
+        }
+
+        Some(PortRange { first, last })
+    }
+}
