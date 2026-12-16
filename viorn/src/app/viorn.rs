@@ -1,5 +1,5 @@
 use super::config::Config;
-use crate::core;
+use crate::{app, core};
 use anyhow::{anyhow, Context};
 use lid::{dns, log, signal};
 use std::{net, path::Path, thread};
@@ -12,19 +12,14 @@ use std::{net, path::Path, thread};
 const LOG_QUEUE_SIZE: usize = 1024;
 const MAX_REM_FILE_SIZE: u64 = 100 * 1024 * 1024u64;
 
-enum Core {
+enum Runtime {
     Xdp(core::Xdp),
     IoUring(core::IoUring),
 }
 
-struct Origin {
-    domain_name: String,
-    address: net::SocketAddr,
-}
-
 pub struct Viorn {
-    core: Core,
-    origins: Vec<Origin>, // TODO: Custom allocator
+    runtime: Runtime,
+    generators: Vec<core::QuicGenerator>, // TODO: Custom allocator
     logger: log::Logger,
     sig_sub: signal::Subscriber,
 }
@@ -41,11 +36,14 @@ impl Viorn {
 
         let origins = Self::create_origins(&config.quic_gen.origins, &resolved_origins);
 
-        let core = Self::create_core(&config, &resolved_origins)?;
+        let runtime = Self::create_runtime(&config, &resolved_origins)?;
+
+        let generators =
+            Self::create_generators(&config.quic_gen, config.core.num_runners as usize, &origins)?;
 
         Ok(Viorn {
-            core: core,
-            origins: origins,
+            runtime: runtime,
+            generators: generators,
             logger: logger,
             sig_sub: sig_sub,
         })
@@ -97,21 +95,24 @@ impl Viorn {
         Ok(ret)
     }
 
-    fn create_origins(raw_origins: &[String], resolved_origins: &[net::SocketAddr]) -> Vec<Origin> {
+    fn create_origins(
+        raw_origins: &[String],
+        resolved_origins: &[net::SocketAddr],
+    ) -> Vec<core::Origin> {
         // At the point when this function is called we know that each entry of the raw origins
         // have been parsed successfully i.e. it contains ':' delimiter for sure and thus "unwrap".
         // We also know that the `resolved_origins` have been produced from the raw ones and thus
         // their count should be equal.
         assert!(raw_origins.len() == resolved_origins.len());
         std::iter::zip(raw_origins, resolved_origins)
-            .map(|pair| Origin {
+            .map(|pair| core::Origin {
                 domain_name: pair.0.split_once(':').unwrap().0.to_string(),
                 address: *pair.1,
             })
-            .collect::<Vec<Origin>>()
+            .collect()
     }
 
-    fn create_core(config: &Config, origins: &[net::SocketAddr]) -> anyhow::Result<Core> {
+    fn create_runtime(config: &Config, origins: &[net::SocketAddr]) -> anyhow::Result<Runtime> {
         return match config.core.kind.as_str() {
             "xdp" => {
                 if let Some(ref cfg) = config.xdp {
@@ -125,7 +126,7 @@ impl Viorn {
                         num_tx_compl_desc: cfg.num_tx_compl_desc,
                         origins: origins,
                     })?;
-                    Ok(Core::Xdp(xdp))
+                    Ok(Runtime::Xdp(xdp))
                 } else {
                     Err(anyhow!(
                         r#"The [xdp] section must be present if core.kind = "xdp""#
@@ -140,6 +141,26 @@ impl Viorn {
                 "Invalid core.kind: invalid core type. Should be xdp or io_uring"
             )),
         };
+    }
+
+    fn create_generators(
+        cfg: &app::config::QuicGenerator,
+        cnt_gens: usize,
+        origins: &[core::Origin],
+    ) -> anyhow::Result<Vec<core::QuicGenerator>> {
+        let rngs = cfg.bind_port_range.split_into_n(cnt_gens).ok_or_else(|| {
+            anyhow!(
+                "Can't split port range {} into {} sub-ranges",
+                cfg.bind_port_range,
+                cnt_gens,
+            )
+        })?;
+        let mut ret = Vec::with_capacity(cnt_gens);
+        for rng in rngs {
+            let g = core::QuicGenerator::new(origins, cfg.bind_addr4, cfg.bind_addr6, rng)?;
+            ret.push(g);
+        }
+        Ok(ret)
     }
 
     pub fn run(&mut self) -> anyhow::Result<()> {

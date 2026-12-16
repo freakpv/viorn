@@ -7,6 +7,7 @@ use std::{fmt, iter, num, str};
 // - the RangeInclusive doesn't support Display and if printing is needed Debug should be used
 // - there is other functionality, such as splitting to sub-ranges, which is also not present
 // out of the box for RangeInclusive and needs to be added on top.
+// - last but not least it's a great learning experience for me.
 
 /// Closed port range `[first, last]`.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
