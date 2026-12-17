@@ -3,8 +3,8 @@ use std::net;
 
 #[derive(Clone)]
 pub struct Origin {
-    domain_name: String,
-    address: net::SocketAddr,
+    pub(crate) domain_name: String,
+    pub(crate) address: net::SocketAddr,
 }
 
 pub struct QuicGenerator {

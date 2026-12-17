@@ -2,7 +2,7 @@ use super::config::Config;
 use crate::{app, core};
 use anyhow::{anyhow, Context};
 use lid::{dns, log, signal};
-use std::{net, path::Path, thread};
+use std::{iter, net, path::Path, thread};
 
 // TODO: Remove the example code
 // let mut mem = [0u8; 1024];
@@ -13,8 +13,8 @@ const LOG_QUEUE_SIZE: usize = 1024;
 const MAX_REM_FILE_SIZE: u64 = 100 * 1024 * 1024u64;
 
 enum Runtime {
-    Xdp(core::Xdp),
-    IoUring(core::IoUring),
+    Xdp(Vec<core::Xdp>),
+    IoUring(Vec<core::IoUring>),
 }
 
 pub struct Viorn {
@@ -116,10 +116,10 @@ impl Viorn {
         return match config.core.kind.as_str() {
             "xdp" => {
                 if let Some(ref cfg) = config.xdp {
-                    let xdp = core::Xdp::new(core::XdpConfig {
+                    let xdp = core::Xdp::new_instances(core::XdpConfig {
                         device: &cfg.device,
                         ebpf_prog_path: &cfg.bpf_program,
-                        num_queues: config.core.num_runners,
+                        num_instances: config.core.num_runners,
                         frame_size: cfg.frame_size,
                         frame_count: cfg.frame_count,
                         num_rx_fill_desc: cfg.num_rx_fill_desc,
@@ -163,11 +163,12 @@ impl Viorn {
         Ok(ret)
     }
 
-    pub fn run(&mut self) -> anyhow::Result<()> {
+    pub fn run(self) -> anyhow::Result<()> {
         let logger = &self.logger;
         let sig_sub = &self.sig_sub;
+        let runtime = self.runtime;
+        let generators = self.generators;
         //let xdp_core = &mut self.core;
-        //let cnt_runners = self.queues.len();
         thread::scope(|s| {
             let mut runners = vec![];
             runners.reserve_exact(3);
@@ -179,18 +180,24 @@ impl Viorn {
                 let _ = sig_sub.wait();
                 logger.stop();
             }));
-            runners.push(Self::spawn_thread(s, "viorn-runner".into(), || {
-                //if let Err(err) = Self::client_loop(xdp_core) {
-                //    eprintln!("QUIC client stopped: {err:#}");
-                //}
-                // TODO
-                //lid::log_info!(logger, "This is thread{}\n", i);
-            }));
+            match runtime {
+                Runtime::Xdp(instances) => {
+                    assert!(instances.len() == generators.len());
+                    for (i, g) in iter::zip(instances, generators) {
+                        runners.push(Self::spawn_thread(s, "viorn-runner".into(), move || {
+                            Self::client_loop(logger, i, g)
+                            // TODO
+                            //lid::log_info!(logger, "This is thread{}\n", i);
+                        }));
+                    }
+                }
+                Runtime::IoUring(_) => unreachable!(),
+            }
         });
         Ok(())
     }
 
-    fn client_loop(_xdp: &mut core::Xdp) -> anyhow::Result<()> {
+    fn client_loop(_log: &log::Logger, _runtime: core::Xdp, _gen: core::QuicGenerator) {
         /*
         // TODO: Move these values to Config once the packet path is wired up.
         const SERVER_NAME: &str = "example.com";
@@ -234,7 +241,6 @@ impl Viorn {
             }
         }
         */
-        Ok(())
     }
 
     fn spawn_thread<'scope, 'env, F>(

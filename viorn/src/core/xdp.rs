@@ -2,7 +2,7 @@ use anyhow::{anyhow, Context};
 use aya::programs;
 use std::os::fd::AsRawFd;
 use std::path::Path;
-use std::{ffi, net};
+use std::{ffi, net, sync};
 use xdp::{nic, socket, umem};
 
 const ORIGINS_IPV4_SIZE: usize = 16;
@@ -15,7 +15,7 @@ type XdpQueuesVec = fastvec::SmallVec<(umem::Umem, xdp::Rings, socket::XdpSocket
 pub struct XdpConfig<'a, 'b, T: AsRef<Path>> {
     pub device: &'a str,
     pub ebpf_prog_path: T,
-    pub num_queues: u32,
+    pub num_instances: u32,
     pub frame_size: u32,
     pub frame_count: u32,
     pub num_rx_fill_desc: u32,
@@ -24,21 +24,28 @@ pub struct XdpConfig<'a, 'b, T: AsRef<Path>> {
 }
 
 pub struct Xdp {
-    // TODO
-    bpf: aya::Ebpf,
-    queues: XdpQueuesVec,
+    bpf: sync::Arc<aya::Ebpf>,
+    mem: umem::Umem,
+    rings: xdp::Rings,
+    sock: socket::XdpSocket,
 }
 
 impl Xdp {
-    pub fn new<T: AsRef<Path>>(cfg: XdpConfig<T>) -> anyhow::Result<Xdp> {
+    pub fn new_instances<T: AsRef<Path>>(cfg: XdpConfig<T>) -> anyhow::Result<Vec<Xdp>> {
         let device = ffi::CString::new(cfg.device)?;
         let mut bpf = Self::load_bpf_program(&device, &cfg.ebpf_prog_path)?;
         let queues = Self::setup_xdp_queues(&device, &mut bpf, &cfg)?;
         Self::set_origins(&mut bpf, cfg.origins)?;
-        Ok(Xdp {
-            bpf: bpf,
-            queues: queues,
-        })
+        let bpf = sync::Arc::new(bpf);
+        Ok(queues
+            .into_iter()
+            .map(|(mem, rings, sock)| Xdp {
+                bpf: bpf.clone(),
+                mem,
+                rings,
+                sock,
+            })
+            .collect())
     }
 
     fn load_bpf_program<P: AsRef<Path>>(
@@ -88,7 +95,7 @@ impl Xdp {
             .try_into()?;
         // TODO: Get nic capabilities: HW checksums, etc and use them for the setup
         let mut queues = XdpQueuesVec::new();
-        for queue_idx in 0..cfg.num_queues {
+        for queue_idx in 0..cfg.num_instances {
             let ifindex = nic::NicIndex::lookup_by_name(device)
                 .with_context(|| format!("Failed to find network interface {}", device.display()))?
                 .with_context(|| format!("Network interface {} doesn't exist", device.display()))?;
